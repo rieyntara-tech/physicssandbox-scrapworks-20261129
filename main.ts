@@ -1,24 +1,39 @@
-// SCRAPWORKS build pipeline (header v2):
-//   1. Vendored makefun-game library (vendor/) provides dossier construction.
-//   2. This entrypoint copies the static game/ tree and QA screenshots into
-//      the grader's output directory, then writes dossier.json.
-//   3. Run with: MAKEFUN_OUTPUT_DIR=out node --experimental-strip-types main.ts
-//      (Node 22 standard library only, no network, no build step).
-import { cpSync, existsSync, mkdirSync, writeFileSync } from 'node:fs';
-import { join } from 'node:path';
-import { fileURLToPath } from 'node:url';
-import { buildDossier, DOSSIER_MAX_BYTES, DOSSIER_MAX_IMAGES, DossierError, GAME_PATH_MAX_BYTES, INDEX_HTML_MAX_BYTES } from './vendor/makefun-game.ts';
+// main.ts - grader entrypoint for the SCRAPWORKS build pipeline.
+//
+// Flow:
+//   1. Resolve the directory this script lives in (the project root).
+//   2. Determine the output directory from MAKEFUN_OUTPUT_DIR (default '/output')
+//      and create it.
+//   3. Recursively copy the 'game' directory into the output directory;
+//      copy 'screenshots' as well when it exists.
+//   4. Build the dossier via buildDossier() from the vendored game module and
+//      write it as dossier.json in the output directory.
+//
+// A DossierError means the submission failed the dossier's own validation
+// rules: report it cleanly and exit 1. Anything else is unexpected and is
+// rethrown so the stack trace surfaces.
+
+import {
+  buildDossier,
+  DossierError,
+} from './vendor/makefun-game.ts';
+
 import type { DossierCaps } from './vendor/makefun-game.ts';
 
-const here = fileURLToPath(new URL('.', import.meta.url));
-const out = process.env.MAKEFUN_OUTPUT_DIR ?? '/output';
+import {
+  copyFile,
+  mkdir,
+  readdir,
+  writeFile,
+} from 'node:fs/promises';
 
-mkdirSync(out, { recursive: true });
-cpSync(join(here, 'game'), join(out, 'game'), { recursive: true });
-mkdirSync(join(out, 'screenshots'), { recursive: true });
-if (existsSync(join(here, 'screenshots'))) {
-  cpSync(join(here, 'screenshots'), join(out, 'screenshots'), { recursive: true });
-}
+import path from 'node:path';
+
+const OUTPUT_DIR_ENV = 'MAKEFUN_OUTPUT_DIR';
+const DEFAULT_OUTPUT_DIR = '/output';
+const GAME_DIR = 'game';
+const SCREENSHOTS_DIR = 'screenshots';
+const DOSSIER_FILENAME = 'dossier.json';
 
 const caps: DossierCaps = {
   text_max_bytes: 163840,
@@ -28,13 +43,48 @@ const caps: DossierCaps = {
   game_path_max_bytes: 1000,
 };
 
-try {
-  writeFileSync(join(out, 'dossier.json'), buildDossier(out, caps));
+function entrypointDir(): string {
+  return path.dirname(path.resolve(process.argv[1] ?? '.'));
+}
+
+async function copyDirInto(srcDir: string, destDir: string): Promise<void> {
+  await mkdir(destDir, { recursive: true });
+  for (const entry of await readdir(srcDir, { withFileTypes: true })) {
+    const src = path.join(srcDir, entry.name);
+    const dest = path.join(destDir, entry.name);
+    if (entry.isDirectory()) {
+      await copyDirInto(src, dest);
+    } else {
+      await copyFile(src, dest);
+    }
+  }
+}
+
+async function main(): Promise<void> {
+  const root = entrypointDir();
+  const out = process.env[OUTPUT_DIR_ENV] || DEFAULT_OUTPUT_DIR;
+
+  await mkdir(out, { recursive: true });
+  await copyDirInto(path.join(root, GAME_DIR), path.join(out, GAME_DIR));
+
+  const rootEntries = await readdir(root, { withFileTypes: true });
+  const screenshotsEntry = rootEntries.find((e) => e.name === SCREENSHOTS_DIR && e.isDirectory());
+  if (screenshotsEntry) {
+    await copyDirInto(path.join(root, SCREENSHOTS_DIR), path.join(out, SCREENSHOTS_DIR));
+  }
+
+  const dossier = buildDossier(out, caps);
+  await writeFile(path.join(out, DOSSIER_FILENAME), dossier);
+
   console.log('dossier written to', out);
   console.log('SCRAPWORKS build complete: 3 screenshots, dossier written');
+}
+
+try {
+  await main();
 } catch (err) {
   if (err instanceof DossierError) {
-    console.error('dossier refused:', err.message);
+    console.log(`dossier refused: ${err.message}`);
     process.exitCode = 1;
   } else {
     throw err;

@@ -1,191 +1,256 @@
-/**
- * scenarios2.js — companion scenario pack for the wreckyard.
- *
- * Adds three more playable setups on top of scenarios.js: a domino gauntlet,
- * a TNT alley chain-reaction strip, and a falling tower finale. Same prop
- * API as scenarios.js (yard.add) with locally seeded RNG for determinism.
- */
+// SCRAPWORKS companion scenario pack #2 - "Rust Alley Sessions"
+// Original layouts, tuned by hand. No dependencies; pure data + builder fns.
 
-export const SCENARIOS2 = {
-  gauntlet: {
-    name: 'Domino Gauntlet',
-    description: 'A snaking domino course guarded by crate walls.',
-    gravity: -9.81,
-    bounds: { width: 70, depth: 24 },
-    extras: buildGauntletExtras,
-  },
-  tntAlley: {
-    name: 'TNT Alley',
-    description: 'Two rows of crates wired with TNT — one nudge, total ruin.',
-    gravity: -9.81,
-    bounds: { width: 64, depth: 18 },
-    extras: buildTntAlleyExtras,
-  },
-  towerFall: {
-    name: 'Tower Fall',
-    description: 'Three slim anvil towers; drop a ball, watch them go.',
-    gravity: -9.81,
-    bounds: { width: 40, depth: 40 },
-    extras: buildTowerFallExtras,
-  },
-};
-
-/** Seeded RNG so every restart of a scenario lays identical props. */
+// ------------------------------------------------------------- seeded RNG
+// mulberry32b: tiny 32-bit PRNG, returns () -> float in [0, 1).
 export function mulberry32b(seed) {
   let a = seed >>> 0;
   return function () {
-    a |= 0; a = (a + 0x6D2B79F5) | 0;
-    let t = Math.imul(a ^ (a >>> 15), 1 | a);
-    t = (t + Math.imul(t ^ (t >>> 7), 61 | t)) ^ t;
+    a = (a + 0x6d2b79f5) >>> 0;
+    let t = a;
+    t = Math.imul(t ^ (t >>> 15), t | 1);
+    t ^= t + Math.imul(t ^ (t >>> 7), t | 61);
     return ((t ^ (t >>> 14)) >>> 0) / 4294967296;
   };
 }
 
-/** Gauntlet: domino snake weaving between three crate walls. */
-export function buildGauntletExtras(yard, seed, rng) {
-  const rand = rng || mulberry32b(seed >>> 0);
-  spawnDominoSnake(yard, -20, 0, 26, rand);
-  spawnCrateWall(yard, -8, 0, 5, rand);
-  spawnCrateWall(yard, 4, 2, 5, rand);
-  spawnCrateWall(yard, 16, -2, 4, rand);
-  spawnDominoSnake(yard, 24, 0, 10, rand);
-}
-
-/** TNT alley: alternating crate stacks and TNT charges down a strip. */
-export function buildTntAlleyExtras(yard, seed, rng) {
-  const rand = rng || mulberry32b(seed >>> 0);
-  for (let i = 0; i < 6; i++) {
-    const x = -18 + i * 7;
-    spawnCrateStack(yard, x, -3, 3 + (i % 2), rand);
-    yard.add({
-      type: 'tnt',
-      shape: 'box',
-      size: [0.9, 0.9, 0.9],
-      position: [x + 3.2, 0.45, 3 + (rand() - 0.5) * 0.2],
-      mass: 1,
-    });
-    spawnCrateStack(yard, x, 3, 3 + ((i + 1) % 2), rand);
-  }
-}
-
-/** Tower fall: three anvil towers plus a wrecking ball on a ramp. */
-export function buildTowerFallExtras(yard, seed, rng) {
-  const rand = rng || mulberry32b(seed >>> 0);
-  spawnAnvilTower(yard, -6, 0, 5, rand);
-  spawnAnvilTower(yard, 2, 2, 6, rand);
-  spawnAnvilTower(yard, 9, -1, 4, rand);
-  yard.add({
-    type: 'ball',
-    shape: 'sphere',
-    size: [1.4, 1.4, 1.4],
-    position: [-14, 6.5, 0],
-    mass: 30,
-  });
-  yard.add({
-    type: 'ramp',
-    shape: 'box',
-    size: [12, 0.4, 3],
-    position: [-9, 3.2, 0],
-    rotationZ: 0.42,
-    mass: 0,
-    static: true,
-  });
-}
-
-/** A straight line of dominoes with a gentle sine wiggle. */
-export function spawnDominoSnake(yard, x0, z0, count, rand) {
-  const height = 1.8, thickness = 0.15, width = 0.8;
+// ------------------------------------------------------------- spawners
+// A wiggling line of dominoes snaking along z.
+function spawnDominoSnake(yard, x0, z0, count, rand) {
+  let x = x0;
+  let z = z0;
   for (let i = 0; i < count; i++) {
-    const x = x0 + i * 1.1;
-    const z = z0 + Math.sin(i * 0.6) * 2.2 + (rand() - 0.5) * 0.02;
     yard.add({
       type: 'domino',
       shape: 'box',
-      size: [thickness, height, width],
-      position: [x, height / 2, z],
-      rotationY: Math.PI / 2,
-      mass: 0.5,
+      size: [0.24, 1.5, 0.6],
+      position: [x, 0.75, z],
+      mass: 1.2,
+      rotationY: Math.sin(i * 0.7) * 0.45 + (rand() - 0.5) * 0.12,
     });
+    x += Math.sin(i * 0.7) * 0.9;
+    z += 0.85;
   }
+  return [x, z]; // hand the tail back so layouts can chain off it
 }
 
-/** A vertical wall of crates n wide and rows tall. */
-export function spawnCrateWall(yard, x, z, rows, rand) {
-  const size = 1.0;
-  for (let row = 0; row < rows; row++) {
-    for (let i = 0; i < 3; i++) {
-      const jitter = (rand() - 0.5) * 0.04;
+// A brick wall of crates, staggered like masonry.
+function spawnCrateWall(yard, x, z, rows, rand) {
+  const S = 1.1;
+  for (let r = 0; r < rows; r++) {
+    const cols = 6 - (r % 2); // offset every other row
+    const off = (r % 2) * S * 0.5;
+    for (let c = 0; c < cols; c++) {
       yard.add({
         type: 'crate',
         shape: 'box',
-        size: [size, size, size],
-        position: [x + i * size, size / 2 + row * size, z + jitter],
-        mass: 2,
+        size: [S, S, S],
+        position: [x + c * S + off - 2.5, S / 2 + r * S, z],
+        mass: 3 + rand() * 2,
+        rotationY: (rand() - 0.5) * 0.08,
       });
     }
   }
 }
 
-/** A single tall stack of crates. */
-export function spawnCrateStack(yard, x, z, rows, rand) {
-  const size = 1.0;
-  for (let row = 0; row < rows; row++) {
-    const jitter = (rand() - 0.5) * 0.05;
-    yard.add({
-      type: 'crate',
-      shape: 'box',
-      size: [size, size, size],
-      position: [x + jitter, size / 2 + row * size, z + jitter],
-      mass: 2,
-    });
+// A tidy tower: 2x2 footprint per level, shrinking toward the top.
+function spawnCrateStack(yard, x, z, rand) {
+  const S = 1.0;
+  for (let lvl = 0; lvl < 4; lvl++) {
+    const half = lvl < 3 ? S / 2 : S / 4;
+    for (const [dx, dz] of [[-half, -half], [half, -half], [-half, half], [half, half]]) {
+      yard.add({
+        type: 'crate',
+        shape: 'box',
+        size: [S, S, S],
+        position: [x + dx, S / 2 + lvl * S, z + dz],
+        mass: 2.5,
+        rotationY: (rand() - 0.5) * 0.05,
+      });
+    }
   }
 }
 
-/** A teetering tower of stacked anvils (heavy, narrow, satisfying). */
-export function spawnAnvilTower(yard, x, z, count, rand) {
-  const size = 1.1;
+// Classic billiards-style pyramid, rows increasing toward the player.
+function spawnCratePyramid(yard, x, z, rows, rand) {
+  const S = 1.0;
+  for (let r = 0; r < rows; r++) {
+    for (let c = 0; c <= r; c++) {
+      yard.add({
+        type: 'crate',
+        shape: 'box',
+        size: [S, S, S],
+        position: [x + c * S - r * S / 2, S / 2 + r * 0.02, z + r * S],
+        mass: 2.8,
+        rotationY: (rand() - 0.5) * 0.1,
+      });
+    }
+  }
+}
+
+// Heavy anvils stacked like coins - tips over beautifully.
+function spawnAnvilTower(yard, x, z, count, rand) {
+  const H = 0.55;
   for (let i = 0; i < count; i++) {
-    const jitter = (rand() - 0.5) * 0.08;
     yard.add({
       type: 'anvil',
       shape: 'box',
-      size: [size, size * 0.6, size],
-      position: [x + jitter, size * 0.3 + i * size * 0.6, z + jitter],
-      mass: 8,
+      size: [1.3, H, 0.9],
+      position: [x + (rand() - 0.5) * 0.12, H / 2 + i * H, z],
+      mass: 14,
+      rotationY: (rand() - 0.5) * 0.2,
     });
   }
 }
 
-// --- v2 additions: wreck course finale -----------------------------------
-
-/** Scenario pack version marker (bumped when builders change). */
-export const SCENARIO_PACK_VERSION = 2;
-
-/**
- * Wreck Course: a sprint through crates into a domino field, ending at
- * a TNT keystone. Registered onto SCENARIOS2 at import time below.
- */
-export function buildWreckCourseExtras(yard, seed, rng) {
-  const rand = rng || mulberry32b(seed >>> 0);
-  spawnCrateWall(yard, -14, 0, 3, rand);
-  spawnCrateWall(yard, -7, 1, 4, rand);
-  spawnDominoSnake(yard, -2, 0, 14, rand);
-  spawnAnvilTower(yard, 8, -2, 4, rand);
+// A big wrecking ball resting on a fixed ramp, ready to roll.
+function spawnRampBall(yard, x, z, rotZ, height) {
   yard.add({
-    type: 'tnt',
+    type: 'ramp',
     shape: 'box',
-    size: [0.9, 0.9, 0.9],
-    position: [14, 0.45, 0],
-    mass: 1,
+    size: [6, 0.4, 3],
+    position: [x, height, z],
+    mass: 0,
+    rotationZ: rotZ,
+    static: true,
+  });
+  const topX = x - Math.sin(rotZ) * 2.4;
+  const topY = height + Math.cos(rotZ) * 2.4 + 0.6;
+  yard.add({
+    type: 'ball',
+    shape: 'sphere',
+    size: [1.2, 1.2, 1.2],
+    position: [topX, topY, z],
+    mass: 40,
   });
 }
 
-Object.assign(SCENARIOS2, {
+// A row of TNT charges marching along x, each with a little position jitter.
+export function spawnTntChain(yard, x0, z0, count, spacing, rand) {
+  for (let i = 0; i < count; i++) {
+    yard.add({
+      type: 'tnt',
+      shape: 'box',
+      size: [1, 1, 1],
+      position: [x0 + i * spacing + (rand() - 0.5) * 0.3, 0.5, z0 + (rand() - 0.5) * 0.3],
+      mass: 2,
+      rotationY: (rand() - 0.5) * 0.5,
+    });
+  }
+}
+
+// ------------------------------------------------------------- builders
+function buildGauntletExtras(yard, seed, rng) {
+  spawnDominoSnake(yard, -8, -10, 10, rng);
+  spawnCrateWall(yard, -4, -4, 3, rng);
+  spawnCratePyramid(yard, 5, 2, 3, rng);
+  spawnAnvilTower(yard, 8, -7, 3, rng);
+  yard.add({ // keystone TNT tucked behind the anvils
+    type: 'tnt', shape: 'box', size: [1, 1, 1],
+    position: [8, 0.5, -9.5], mass: 2, rotationY: rng() * 0.4,
+  });
+  spawnRampBall(yard, 0, 10, -0.22, 1.8);
+}
+
+function buildTntAlleyExtras(yard, seed, rng) {
+  for (const [x, z] of [[-9, -6], [-3, 0], [3, 6], [9, 12]]) {
+    yard.add({ type: 'tnt', shape: 'box', size: [1, 1, 1], position: [x, 0.5, z], mass: 2 });
+  }
+  spawnDominoSnake(yard, -10, -12, 12, rng);
+  spawnCrateStack(yard, 6, -8, rng);
+  spawnAnvilTower(yard, -7, 6, 4, rng);
+  yard.add({ // chain trigger between crates and anvils
+    type: 'tnt', shape: 'box', size: [1, 1, 1],
+    position: [0, 0.5, 3], mass: 2, rotationY: rng() * 3,
+  });
+  spawnRampBall(yard, -1, -14, 0.18, 2.0);
+}
+
+function buildTowerFallExtras(yard, seed, rng) {
+  spawnCrateStack(yard, -6, 0, rng);
+  spawnCrateStack(yard, 6, 0, rng);
+  spawnAnvilTower(yard, 0, -8, 5, rng);
+  spawnCrateWall(yard, 0, 8, 4, rng);
+  spawnCratePyramid(yard, 0, -2, 4, rng);
+  yard.add({
+    type: 'tnt', shape: 'box', size: [1, 1, 1],
+    position: [0, 0.5, -10.5], mass: 2, rotationY: rng() * 0.6,
+  });
+  spawnRampBall(yard, 11, -6, -0.25, 2.2);
+}
+
+function buildWreckCourseExtras(yard, seed, rng) {
+  spawnDominoSnake(yard, -12, -12, 14, rng);
+  spawnCrateWall(yard, -6, -2, 2, rng);
+  spawnAnvilTower(yard, -1, 2, 3, rng);
+  spawnCratePyramid(yard, 4, 5, 3, rng);
+  spawnCrateStack(yard, 9, 9, rng);
+  for (const [x, z] of [[-8, -8], [2, 0], [8, 6]]) {
+    yard.add({ type: 'tnt', shape: 'box', size: [1, 1, 1], position: [x, 0.5, z], mass: 2, rotationY: rng() });
+  }
+  spawnRampBall(yard, 0, -16, 0.2, 1.6);
+}
+
+// Two anvil towers flanking a cluster of TNT crates in a compact yard.
+function buildSabotageExtras(yard, seed, rng) {
+  spawnAnvilTower(yard, -8, 0, 4, rng);
+  spawnAnvilTower(yard, 8, 0, 4, rng);
+  for (const [x, z] of [[-2, -2], [2, -2], [-2, 2], [2, 2], [0, 0]]) {
+    yard.add({
+      type: 'tnt',
+      shape: 'box',
+      size: [1, 1, 1],
+      position: [x, 0.5, z],
+      mass: 2,
+      rotationY: rng() * Math.PI,
+    });
+  }
+  spawnTntChain(yard, -5, 7, 4, 2.4, rng);
+  yard.add({
+    type: 'crate',
+    shape: 'box',
+    size: [1, 1, 1],
+    position: [0, 1.5, 0],
+    mass: 2.5,
+    rotationY: (rng() - 0.5) * 0.1,
+  });
+}
+
+// ------------------------------------------------------------- pack
+export const SCENARIOS2 = {
+  gauntlet: {
+    name: 'Gauntlet',
+    description: 'Domino snake, crate wall and anvil gates - punch through all of it.',
+    gravity: -9.81,
+    bounds: { width: 40, depth: 40 },
+    extras: buildGauntletExtras,
+  },
+  tntAlley: {
+    name: 'TNT Alley',
+    description: 'A straight lane lined with powder kegs. One spark, one long boom.',
+    gravity: -9.81,
+    bounds: { width: 30, depth: 60 },
+    extras: buildTntAlleyExtras,
+  },
+  towerFall: {
+    name: 'Tower Fall',
+    description: 'Twin stacks around an anvil spire. Topple the middle and watch it cascade.',
+    gravity: -9.81,
+    bounds: { width: 36, depth: 36 },
+    extras: buildTowerFallExtras,
+  },
   wreckCourse: {
     name: 'Wreck Course',
-    description: 'Crates, dominoes, anvils and one TNT keystone to end the run.',
+    description: 'Obstacle gauntlet from end to end: dominoes, walls, pyramids and kegs.',
     gravity: -9.81,
-    bounds: { width: 48, depth: 24 },
+    bounds: { width: 44, depth: 50 },
     extras: buildWreckCourseExtras,
   },
-});
+  sabotage: {
+    name: 'Sabotage',
+    description: 'A compact yard: twin anvil towers flanking a cache of TNT crates. Light the fuse.',
+    gravity: -9.81,
+    bounds: { width: 40, depth: 24 },
+    extras: buildSabotageExtras,
+  },
+};

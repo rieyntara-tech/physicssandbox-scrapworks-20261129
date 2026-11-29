@@ -1,133 +1,178 @@
-/**
- * leaderboard.js — local high-score board for the wreckyard.
- *
- * Scores are computed from wreckage statistics (mass toppled, TNT chains,
- * biggest single impact) and persisted to localStorage. The board renders
- * as a small overlay; every entry is validated before display so a bad or
- * tampered local store can never break the game boot.
- */
+// leaderboard.js — local high-score board for SCRAPWORKS wreckyard.
+// Plain ES module. All persistence goes through an injectable storage
+// object (defaults to window.localStorage) so tests can pass a fake.
 
-export const LEADERBOARD_KEY = 'scrapworks-leaderboard-v1';
-export const LEADERBOARD_MAX = 10;
+const LEADERBOARD_KEY = 'scrapworks-leaderboard-v1';
+const LEADERBOARD_MAX = 10;
 
-export const EMPTY_SCORE = {
-  name: 'ANON',
-  score: 0,
-  toppledMass: 0,
-  tntChains: 0,
-  bestImpulse: 0,
-  at: 0,
+// Score formula: mass dominates volume, chains reward big setups,
+// impulse rewards a single hard hit. Rounded to whole points.
+const computeScore = ({ toppledMass = 0, tntChains = 0, bestImpulse = 0 } = {}) => {
+  const score = Math.round(toppledMass * 3 + tntChains * 250 + bestImpulse * 2);
+  return { score, toppledMass, tntChains, bestImpulse };
 };
 
-/**
- * Score a run from raw wreckage stats.
- * Weights: mass is the bread and butter, chains reward setup play,
- * impulse rewards the single satisfying hit.
- */
-export function computeScore({ toppledMass = 0, tntChains = 0, bestImpulse = 0 } = {}) {
-  const mass = Math.max(0, Number(toppledMass) || 0);
-  const chains = Math.max(0, Number(tntChains) || 0);
-  const impulse = Math.max(0, Number(bestImpulse) || 0);
-  const score = Math.round(mass * 3 + chains * 250 + impulse * 2);
-  return { score, toppledMass: mass, tntChains: chains, bestImpulse: impulse };
-}
-
-/** Defensive read of the persisted board; anything malformed returns []. */
-export function loadBoard(storage = safeLocalStorage()) {
-  if (!storage) return [];
-  let raw = null;
+// Read the raw board out of storage. Any trouble — missing storage,
+// malformed JSON, wrong shapes, NaN scores — yields an empty array
+// rather than throwing; the board is cosmetic, it must never crash.
+const loadBoard = (storage = typeof window !== 'undefined' ? window.localStorage : null) => {
   try {
-    raw = storage.getItem(LEADERBOARD_KEY);
-  } catch (_err) {
+    if (!storage || typeof storage.getItem !== 'function') return [];
+    const raw = storage.getItem(LEADERBOARD_KEY);
+    if (!raw) return [];
+    const parsed = JSON.parse(raw);
+    if (!Array.isArray(parsed)) return [];
+    return parsed.filter((e) => isValidEntry(e));
+  } catch {
     return [];
   }
-  if (!raw) return [];
-  let parsed;
-  try {
-    parsed = JSON.parse(raw);
-  } catch (_err) {
-    return [];
-  }
-  if (!Array.isArray(parsed)) return [];
-  return parsed.filter(isValidEntry).slice(0, LEADERBOARD_MAX);
-}
+};
 
-/** Validate one entry; rejects NaN scores, wrong types, absurd lengths. */
-export function isValidEntry(e) {
+// An entry needs a finite numeric score, a finite numeric at (timestamp),
+// and a name that is a string (or missing entirely — we tolerate that).
+const isValidEntry = (e) => {
   if (!e || typeof e !== 'object') return false;
-  if (typeof e.score !== 'number' || !Number.isFinite(e.score) || e.score < 0) return false;
-  if (typeof e.name !== 'string' || e.name.length === 0 || e.name.length > 24) return false;
+  if (typeof e.score !== 'number' || !Number.isFinite(e.score)) return false;
   if (typeof e.at !== 'number' || !Number.isFinite(e.at)) return false;
+  if (e.name !== undefined && typeof e.name !== 'string') return false;
   return true;
-}
+};
 
-/** Insert a score, keep the board sorted and capped, persist it. */
-export function submitScore(entry, storage = safeLocalStorage()) {
-  if (!isValidEntry(entry)) return { board: loadBoard(storage), rank: -1 };
-  const board = loadBoard(storage);
-  const stamped = { ...EMPTY_SCORE, ...entry, at: entry.at || Date.now() };
-  board.push(stamped);
-  board.sort((a, b) => b.score - a.score || a.at - b.at);
-  const trimmed = board.slice(0, LEADERBOARD_MAX);
-  const rank = trimmed.indexOf(stamped) + 1;
-  if (storage) {
-    try {
-      storage.setItem(LEADERBOARD_KEY, JSON.stringify(trimmed));
-    } catch (_err) { /* quota or private mode: keep in-memory only */ }
+// Insert a validated entry into the board. Order: score descending,
+// then earlier submission first (stable tiebreak). Persist the capped
+// board and report where the new entry landed (1-based rank, or null
+// if it fell off the bottom).
+const submitScore = (entry, storage = typeof window !== 'undefined' ? window.localStorage : null) => {
+  const clean = {
+    name: typeof entry?.name === 'string' && entry.name ? entry.name : 'ANON',
+    score: Number(entry?.score) || 0,
+    toppledMass: Number(entry?.toppledMass) || 0,
+    tntChains: Number(entry?.tntChains) || 0,
+    bestImpulse: Number(entry?.bestImpulse) || 0,
+    at: Number.isFinite(entry?.at) ? entry.at : Date.now(),
+  };
+
+  if (!qualifies(clean, loadBoard(storage))) {
+    return { board: loadBoard(storage), rank: null };
   }
-  return { board: trimmed, rank };
-}
 
-/** True when a score beats the current cutoff for the board. */
-export function qualifies(entry, board) {
+  const board = [...loadBoard(storage), clean]
+    .sort((a, b) => b.score - a.score || a.at - b.at)
+    .slice(0, LEADERBOARD_MAX);
+
+  try {
+    if (storage && typeof storage.setItem === 'function') {
+      storage.setItem(LEADERBOARD_KEY, JSON.stringify(board));
+    }
+  } catch {
+    // Storage may be full or blocked (private mode). Board stays in memory.
+  }
+
+  const rank = board.indexOf(clean) + 1 || null;
+  return { board, rank };
+};
+
+// A new entry earns a slot if the board isn't full yet or it beats the
+// worst score currently stored.
+const qualifies = (entry, board) => {
   if (!isValidEntry(entry)) return false;
   if (board.length < LEADERBOARD_MAX) return true;
-  return entry.score > board[board.length - 1].score;
-}
+  const worst = board[board.length - 1];
+  return entry.score > worst.score;
+};
 
-/** Render the board into an overlay element (or create one). */
-export function renderBoard(board, container) {
-  let host = container;
-  if (!host && typeof document !== 'undefined') {
-    host = document.createElement('div');
-    host.id = 'leaderboard-overlay';
-    host.style.cssText = 'position:absolute;top:12px;right:12px;min-width:180px;padding:8px 10px;'
-      + 'background:rgba(12,14,18,0.82);color:#e8e4d8;font:12px monospace;border-radius:6px;pointer-events:none;';
-    document.body.appendChild(host);
+// Left-pad a string to a fixed width with spaces (or zeros) so columns
+// line up in the monospace overlay. Longer input is truncated.
+const pad = (str, width, fill = ' ') => {
+  const s = String(str);
+  return s.length >= width ? s.slice(0, width) : fill.repeat(width - s.length) + s;
+};
+
+// Fixed-position monospace overlay in the top-right corner. Created on
+// first call, reused (only the rows are rebuilt) on every later call.
+const renderBoard = (board, container = document.body) => {
+  let overlay = document.getElementById('scrapworks-leaderboard');
+  if (!overlay) {
+    overlay = document.createElement('div');
+    overlay.id = 'scrapworks-leaderboard';
+    overlay.style.cssText = [
+      'position:fixed',
+      'top:12px',
+      'right:12px',
+      'z-index:9999',
+      'font-family:monospace',
+      'font-size:12px',
+      'line-height:1.4',
+      'color:#e8d9a0',
+      'background:rgba(20,16,10,0.85)',
+      'border:1px solid #6b5a2e',
+      'border-radius:4px',
+      'padding:8px 10px',
+      'pointer-events:none',
+      'white-space:pre',
+    ].join(';');
+    container.appendChild(overlay);
   }
-  if (!host) return null;
-  const rows = board.length
-    ? board.map((e, i) => `${String(i + 1).padStart(2, ' ')}. ${pad(e.name, 10)} ${String(e.score).padStart(7, ' ')}`).join('
-')
-    : 'no scores yet — wreck something';
-  host.textContent = 'WRECK BOARD
-' + rows;
-  return host;
-}
 
-/** Toggle overlay visibility; returns the new visible state. */
-export function toggleVisible(host) {
-  if (!host) return false;
-  const show = host.style.display === 'none';
-  host.style.display = show ? 'block' : 'none';
-  return show;
-}
-
-function pad(s, n) {
-  return (s.length >= n ? s.slice(0, n) : s + ' '.repeat(n - s.length));
-}
-
-function safeLocalStorage() {
-  if (typeof localStorage === 'undefined') return null;
-  try {
-    return localStorage;
-  } catch (_err) {
-    return null;
+  const lines = [];
+  lines.push('== SCRAPWORKS HALL OF WRECKS ==');
+  if (!board.length) {
+    lines.push('  no wrecks yet. topple something.');
+  } else {
+    board.forEach((e, i) => {
+      const rank = pad(String(i + 1), 2, '0');
+      const name = pad(e.name || 'ANON', 8);
+      const score = pad(String(Math.round(e.score)), 7, ' ');
+      lines.push(`${rank}. ${name}  ${score}`);
+    });
   }
+
+  // Rebuild only the text content; the div itself is reused.
+  overlay.textContent = lines.join('\n');
+  return overlay;
+};
+
+// Show/hide the overlay (created lazily so toggling works before any
+// render). Returns the new visibility state.
+const toggleVisible = (host = document.body) => {
+  let overlay = document.getElementById('scrapworks-leaderboard');
+  if (!overlay) overlay = renderBoard(loadBoard(), host);
+  const hidden = overlay.style.display === 'none';
+  overlay.style.display = hidden ? 'block' : 'none';
+  return hidden;
+};
+
+// Attach the public surface to window for debug console access, but
+// never let a restricted environment (strict CSP sandbox, exotic
+// runtimes) blow up the module import.
+try {
+  if (typeof window !== 'undefined') {
+    window.SCRAPWORKS_LEADERBOARD = {
+      LEADERBOARD_KEY,
+      LEADERBOARD_MAX,
+      computeScore,
+      loadBoard,
+      isValidEntry,
+      submitScore,
+      qualifies,
+      renderBoard,
+      toggleVisible,
+      pad,
+    };
+  }
+} catch {
+  // Silent: the ES module exports below are the real contract.
 }
 
-if (typeof window !== 'undefined') {
-  try {
-    window.SCRAPWORKS_LEADERBOARD = { computeScore, submitScore, loadBoard, renderBoard, toggleVisible };
-  } catch (_err) { /* headless */ }
-}
+export {
+  LEADERBOARD_KEY,
+  LEADERBOARD_MAX,
+  computeScore,
+  loadBoard,
+  isValidEntry,
+  submitScore,
+  qualifies,
+  renderBoard,
+  toggleVisible,
+  pad,
+};

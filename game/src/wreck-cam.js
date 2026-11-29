@@ -1,294 +1,257 @@
-/**
- * wreck-cam.js — cinematic director camera for the wreckyard.
- *
- * Watches the physics world for big impacts and directs a slow-motion
- * "wreck cam": the camera drifts toward the largest recent collision,
- * eases in with a spring, punches a subtle zoom on the killing blow and
- * hands control back to the player after the dust settles.
- *
- * Self-contained: it attaches to whatever global yard hooks exist and
- * degrades to a no-op in headless or unit-test environments.
- */
+// wreck-cam.js — cinematic director camera for SCRAPWORKS wreckyard
+//
+// Watches impact events and, when a hit is violent enough, cuts to a
+// scripted "take": a slow-motion orbit push-in around the wreckage that
+// eases back to the normal follow camera once the dust settles.
+
+export const DEFAULT_WRECK_CAM_OPTIONS = {
+  triggerImpulse: 14,   // minimum impulse that earns a take
+  slowmoScale: 0.35,    // time scale while filming
+  slowmoDuration: 1.6,  // seconds of real time spent filming
+  zoomPunch: 0.18,      // fraction of fov stolen at the moment of the cut
+  springStiffness: 5.5, // follow-spring responsiveness
+  springDamping: 0.82,  // follow-spring damping ratio-ish factor
+  cooldown: 2.4,        // seconds before another take may start
+  edgePadding: 2.5,     // world units kept between subject and frame edge
+};
 
 const TAU = Math.PI * 2;
 
-export const DEFAULT_WRECK_CAM_OPTIONS = {
-  triggerImpulse: 14,      // minimum collision impulse worth filming
-  slowmoScale: 0.35,       // time scale while filming
-  slowmoDuration: 1.6,     // seconds of slowed time per take
-  zoomPunch: 0.18,         // extra zoom fraction on the peak hit
-  springStiffness: 5.5,    // camera follow spring
-  springDamping: 0.82,     // follow spring damping
-  cooldown: 2.4,           // seconds between takes
-  edgePadding: 2.5,        // world units kept in frame around the wreck
-};
+// Wrap an angular difference into [-PI, PI] so interpolation takes the
+// short way around the circle.
+export function shortestAngle(d) {
+  return ((d + Math.PI) % TAU + TAU) % TAU - Math.PI;
+}
 
-/**
- * Director state machine: idle -> cueing -> filming -> settling -> idle.
- */
+// Where the camera sits on its lazy orbit at time t. Phase offsets it so
+// consecutive takes do not all start from the same bearing.
+export function orbitAngle(t, phase = 0) {
+  return phase + t * 0.7 + Math.sin(t * 0.9) * 0.35;
+}
+
+// Blend two frames by matching body ids. Bodies present in only one
+// frame are copied through from the frame that has them; bodies in both
+// get position lerp + shortest-arc angle lerp.
+export function blendFrames(a, b, u) {
+  const k = u <= 0 ? 0 : u >= 1 ? 1 : u;
+  const map = new Map();
+  for (const body of a.bodies) map.set(body.id, { a: body });
+  for (const body of b.bodies) {
+    const entry = map.get(body.id);
+    if (entry) entry.b = body;
+    else map.set(body.id, { b: body });
+  }
+  const bodies = [];
+  for (const { a: pa, b: pb } of map.values()) {
+    if (pa && pb) {
+      const dAngle = shortestAngle(pb.angle - pa.angle);
+      bodies.push({
+        id: pa.id,
+        x: pa.x + (pb.x - pa.x) * k,
+        y: pa.y + (pb.y - pa.y) * k,
+        angle: pa.angle + dAngle * k,
+      });
+    } else {
+      bodies.push({ ...(pa || pb) });
+    }
+  }
+  return { t: a.t + (b.t - a.t) * k, bodies };
+}
+
+// Fixed-capacity ring of world snapshots for replays. Frames must be
+// pushed in time order; nearest() and sample() binary-search the buffer.
+export class ReplayBuffer {
+  constructor(capacity = 240) {
+    this.capacity = capacity;
+    this.frames = [];
+  }
+
+  push(frame) {
+    this.frames.push(frame);
+    if (this.frames.length > this.capacity) this.frames.shift();
+  }
+
+  clear() {
+    this.frames.length = 0;
+  }
+
+  // Index of the last frame with t <= given t (clamped to range).
+  nearest(t) {
+    const frames = this.frames;
+    if (frames.length === 0) return -1;
+    let lo = 0;
+    let hi = frames.length - 1;
+    while (lo < hi) {
+      const mid = (lo + hi + 1) >> 1;
+      if (frames[mid].t <= t) lo = mid;
+      else hi = mid - 1;
+    }
+    return lo;
+  }
+
+  // Interpolated frame at time t. Falls back to end frames outside range.
+  sample(t) {
+    const frames = this.frames;
+    if (frames.length === 0) return null;
+    const idx = this.nearest(t);
+    const a = frames[idx];
+    if (idx >= frames.length - 1 || t <= a.t) return { ...a };
+    return blendFrames(a, frames[idx + 1], (t - a.t) / (frames[idx + 1].t - a.t));
+  }
+}
+
+// The director. Life cycle: idle until reportImpact/cueTake sees a hit
+// worth filming -> filming (slow-mo orbit) -> settling (spring eases
+// back to the player) -> idle. A cooldown keeps takes from chaining.
 export class WreckCam {
   constructor(options = {}) {
-    this.options = { ...DEFAULT_WRECK_CAM_OPTIONS, ...options };
+    this.opts = { ...DEFAULT_WRECK_CAM_OPTIONS, ...options };
     this.state = 'idle';
-    this.stateT = 0;
-    this.target = null;
-    this.camPos = { x: 0, y: 6, z: 16 };
-    this.camVel = { x: 0, y: 0, z: 0 };
+    this.time = 0;          // seconds elapsed in current state
+    this.lastTakeAt = -Infinity;
+    this.target = { x: 0, y: 0, z: 0 };
+    this.camera = { x: 0, y: 0, z: 0 }; // spring-driven position
+    this.velocity = { x: 0, y: 0, z: 0 };
+    this.orbitPhase = 0;
     this.baseFov = 60;
-    this.fov = 60;
-    this.takeScore = 0;
-    this.recentImpacts = [];
+    this.recentImpacts = []; // tiny ring of {x, y, z, impulse, t}
+    this.recentImpactsLimit = 8;
   }
 
-  /** Feed one collision event: {x, y, z, impulse, at}. */
-  reportImpact(impact) {
-    if (!impact || typeof impact.impulse !== 'number') return;
-    this.recentImpacts.push(impact);
-    if (this.recentImpacts.length > 32) this.recentImpacts.shift();
-    if (impact.impulse >= this.options.triggerImpulse && this.state === 'idle') {
-      this.cueTake(impact);
-    } else if (this.state === 'filming' && impact.impulse > this.takeScore) {
-      this.takeScore = impact.impulse;
-      this.target = { x: impact.x, y: impact.y, z: impact.z };
-    }
+  // Feed impact events here; loud hits inside the cooldown window still
+  // get recorded for the ring but do not trigger a new take.
+  reportImpact({ x = 0, y = 0, z = 0, impulse = 0 } = {}) {
+    this.recentImpacts.push({ x, y, z, impulse, t: this.now() });
+    if (this.recentImpacts.length > this.recentImpactsLimit) this.recentImpacts.shift();
+    if (impulse >= this.opts.triggerImpulse) this.cueTake({ x, y, z });
   }
 
-  /** Start filming around an impact point. */
-  cueTake(impact) {
+  now() {
+    return this._worldTime || 0;
+  }
+
+  cueTake(impact = {}) {
+    if (this.state !== 'idle') return false;
+    if (this.now() - this.lastTakeAt < this.opts.cooldown) return false;
     this.state = 'filming';
-    this.stateT = 0;
-    this.takeScore = impact.impulse;
-    this.target = { x: impact.x, y: impact.y, z: impact.z };
+    this.time = 0;
+    this.target.x = impact.x ?? 0;
+    this.target.y = impact.y ?? 0;
+    this.target.z = impact.z ?? 0;
+    // Alternate the starting bearing so takes feel varied.
+    this.orbitPhase += 2.4;
+    this.lastTakeAt = this.now();
+    return true;
   }
 
-  /** Per-frame update; dt in seconds, timeScale controlled by the game. */
+  // Critically damped spring step toward (tx, ty, tz).
+  springToward(tx, ty, tz, dt) {
+    const k = this.opts.springStiffness;
+    const c = this.opts.springDamping;
+    const step = (pos, vel, target) => {
+      const accel = (target - pos) * k - vel * c;
+      vel += accel * dt;
+      return [pos + vel * dt, vel];
+    };
+    [this.camera.x, this.velocity.x] = step(this.camera.x, this.velocity.x, tx);
+    [this.camera.y, this.velocity.y] = step(this.camera.y, this.velocity.y, ty);
+    [this.camera.z, this.velocity.z] = step(this.camera.z, this.velocity.z, tz);
+  }
+
   update(dt, ctx = {}) {
-    this.stateT += dt;
+    if (typeof ctx.time === 'number') this._worldTime = ctx.time;
+    this.time += dt;
+    const opts = this.opts;
+    const follow = ctx.playerPos || this.target;
+
+    let timeScale = ctx.timeScale ?? 1;
+    let fov = this.baseFov;
+
     if (this.state === 'filming') {
-      if (this.stateT >= this.options.slowmoDuration || !this.target) {
+      timeScale = opts.slowmoScale;
+      // Punch the fov in at the cut, then relax it while orbiting.
+      const punch = Math.max(0, 1 - this.time / (opts.slowmoDuration * 0.6));
+      fov = this.baseFov * (1 - opts.zoomPunch * punch);
+      const ang = orbitAngle(this.time, this.orbitPhase);
+      const radius = opts.edgePadding + 3;
+      const orbitPos = {
+        x: this.target.x + Math.cos(ang) * radius,
+        y: this.target.y + Math.sin(ang) * radius * 0.6,
+        z: this.target.z + 4 + Math.sin(this.time * 0.5) * 0.5,
+      };
+      this.springToward(orbitPos.x, orbitPos.y, orbitPos.z, dt);
+      if (this.time >= opts.slowmoDuration) {
         this.state = 'settling';
-        this.stateT = 0;
+        this.time = 0;
       }
-    } else if (this.state === 'settling' && this.stateT >= this.options.cooldown * 0.4) {
-      this.state = 'idle';
-      this.target = null;
+    } else if (this.state === 'settling') {
+      // Ease time scale and fov back to normal, keep springing to player.
+      const relax = Math.min(1, this.time / 0.9);
+      timeScale = opts.slowmoScale + (1 - opts.slowmoScale) * relax;
+      fov = this.baseFov * (1 - opts.zoomPunch * (1 - relax));
+      this.springToward(follow.x, follow.y, follow.z, dt);
+      if (relax >= 1) {
+        this.state = 'idle';
+        this.time = 0;
+      }
+    } else {
+      // idle: plain spring follow of the player.
+      this.springToward(follow.x, follow.y, follow.z, dt);
     }
-
-    const want = this.currentTargetOrHome(ctx);
-    this.stepSpring(dt, want);
-
-    // FOV: punch in on the peak impulse, relax afterwards.
-    const punch = this.state === 'filming'
-      ? this.options.zoomPunch * Math.min(1, this.takeScore / 40)
-      : 0;
-    const wantFov = this.baseFov * (1 - punch);
-    this.fov += (wantFov - this.fov) * Math.min(1, dt * 6);
 
     return {
-      timeScale: this.state === 'filming' ? this.options.slowmoScale : 1,
-      position: { ...this.camPos },
-      fov: this.fov,
+      timeScale,
+      position: { x: this.camera.x, y: this.camera.y, z: this.camera.z },
+      fov,
       state: this.state,
     };
   }
-
-  currentTargetOrHome(ctx) {
-    if (this.target) return this.target;
-    if (ctx.playerPos) return ctx.playerPos;
-    return { x: 0, y: 2, z: 0 };
-  }
-
-  /** Critically-damped-ish spring toward the wanted position. */
-  stepSpring(dt, want) {
-    const k = this.options.springStiffness;
-    const damp = this.options.springDamping;
-    for (const axis of ['x', 'y', 'z']) {
-      const w = want[axis] ?? 0;
-      const p = this.camPos[axis];
-      const v = this.camVel[axis];
-      const a = (w - p) * k - v * (1 - damp);
-      this.camVel[axis] = v + a * dt;
-      this.camPos[axis] = p + this.camVel[axis] * dt;
-    }
-  }
 }
 
-/**
- * Attach the wreck cam to a running game instance.
- * Listens to `impact` events if the yard exposes addEventListener.
- */
+// Wire the camera to a game instance: listen for impact events, wrap
+// game.update to drive the camera and apply its time scale, and expose
+// the sampled replay buffer.
 export function attachWreckCam(game, options = {}) {
-  if (!game || typeof game !== 'object') return null;
   const cam = new WreckCam(options);
-  if (typeof game.addEventListener === 'function') {
-    game.addEventListener('impact', (e) => cam.reportImpact(e.detail || e));
+  const buffer = new ReplayBuffer(240);
+
+  const emit = game.emit || game.on;
+  if (typeof game.on === 'function') {
+    game.on('impact', (e) => cam.reportImpact(e));
   }
-  const prevUpdate = typeof game.update === 'function' ? game.update.bind(game) : null;
-  game.update = (dt, ...rest) => {
-    const frame = cam.update(dt, { playerPos: game.playerPos });
-    if (prevUpdate) return prevUpdate(frame.timeScale * dt, ...rest);
-    return frame;
+
+  const originalUpdate = game.update.bind(game);
+  game.update = function wreckCamUpdate(dt, ...rest) {
+    const result = originalUpdate(dt, ...rest);
+    const ctx = {
+      playerPos: game.playerPos || (result && result.playerPos) || cam.target,
+      time: game.time,
+      timeScale: result && result.timeScale,
+    };
+    const camResult = cam.update(dt, ctx);
+    if (result && camResult.timeScale !== 1) result.timeScale = camResult.timeScale;
+    if (typeof game.setCamera === 'function') {
+      game.setCamera(camResult.position, camResult.fov);
+    }
+    if (typeof game.getBodies === 'function') {
+      buffer.push({
+        t: game.time || 0,
+        bodies: game.getBodies().map((b) => ({ id: b.id, x: b.x, y: b.y, angle: b.angle })),
+      });
+    }
+    return camResult.timeScale;
   };
+
+  game.wreckCam = cam;
+  game.replayBuffer = buffer;
   return cam;
 }
 
-/** Angular helper used by the orbit drift during the settle phase. */
-export function orbitAngle(t, radiusPhase = 0) {
-  return (t * 0.35 + radiusPhase) % TAU;
-}
-
-if (typeof window !== 'undefined') {
-  try {
-    window.SCRAPWORKS_WRECK_CAM = { WreckCam, attachWreckCam, orbitAngle };
-  } catch (_err) { /* headless */ }
-}
-
-/**
- * ReplayBuffer — ring buffer of recent world snapshots for instant replays.
- * Holds fixed-size frames of body transforms so the wreck cam can scrub
- * back through a collapse without touching the physics engine.
- */
-export class ReplayBuffer {
-  constructor(capacity = 240) {
-    this.capacity = capacity;
-    this.frames = [];
+// Optional browser global for the demo page / console tinkering.
+try {
+  if (typeof window !== 'undefined') {
+    window.SCRAPWORKS_WRECK_CAM = { WreckCam, ReplayBuffer, DEFAULT_WRECK_CAM_OPTIONS, blendFrames, shortestAngle, orbitAngle, attachWreckCam };
   }
-
-  /** Push one frame: {t, bodies:[{id, x, y, angle}]} (oldest dropped). */
-  push(frame) {
-    if (!frame || !Array.isArray(frame.bodies)) return this.frames.length;
-    this.frames.push(frame);
-    if (this.frames.length > this.capacity) this.frames.shift();
-    return this.frames.length;
-  }
-
-  /** Frame nearest time t; null when the buffer is empty. */
-  nearest(t) {
-    let best = null;
-    let bestErr = Infinity;
-    for (const f of this.frames) {
-      const err = Math.abs(f.t - t);
-      if (err < bestErr) {
-        bestErr = err;
-        best = f;
-      }
-    }
-    return best;
-  }
-
-  /** Interpolated body positions at time t (linear, nearest frames). */
-  sample(t) {
-    if (this.frames.length === 0) return null;
-    for (let i = 1; i < this.frames.length; i++) {
-      const a = this.frames[i - 1];
-      const b = this.frames[i];
-      if (a.t <= t && t <= b.t) {
-        const u = b.t === a.t ? 0 : (t - a.t) / (b.t - a.t);
-        return blendFrames(a, b, u);
-      }
-    }
-    return t <= this.frames[0].t ? this.frames[0] : this.frames[this.frames.length - 1];
-  }
-
-  clear() {
-    this.frames = [];
-  }
-}
-
-/** Blend two frames; body ids missing from one side snap to the other. */
-export function blendFrames(a, b, u) {
-  const bodies = [];
-  const map = new Map(b.bodies.map((bd) => [bd.id, bd]));
-  for (const bd of a.bodies) {
-    const other = map.get(bd.id);
-    bodies.push(other
-      ? { id: bd.id, x: bd.x + (other.x - bd.x) * u, y: bd.y + (other.y - bd.y) * u, angle: bd.angle + shortestAngle(other.angle - bd.angle) * u }
-      : bd);
-  }
-  for (const bd of b.bodies) {
-    if (!a.bodies.some((x) => x.id === bd.id)) bodies.push(bd);
-  }
-  return { t: a.t + (b.t - a.t) * u, bodies };
-}
-
-/** Wrap an angular delta into [-PI, PI] so blending takes the short way. */
-export function shortestAngle(d) {
-  while (d > Math.PI) d -= TAU;
-  while (d < -Math.PI) d += TAU;
-  return d;
-}
-
-/**
- * ReplayBuffer — ring buffer of recent world snapshots for instant replays.
- * Holds fixed-size frames of body transforms so the wreck cam can scrub
- * back through a collapse without touching the physics engine.
- */
-export class ReplayBuffer {
-  constructor(capacity = 240) {
-    this.capacity = capacity;
-    this.frames = [];
-  }
-
-  /** Push one frame: {t, bodies:[{id, x, y, angle}]} (oldest dropped). */
-  push(frame) {
-    if (!frame || !Array.isArray(frame.bodies)) return this.frames.length;
-    this.frames.push(frame);
-    if (this.frames.length > this.capacity) this.frames.shift();
-    return this.frames.length;
-  }
-
-  /** Frame nearest time t; null when the buffer is empty. */
-  nearest(t) {
-    let best = null;
-    let bestErr = Infinity;
-    for (const f of this.frames) {
-      const err = Math.abs(f.t - t);
-      if (err < bestErr) {
-        bestErr = err;
-        best = f;
-      }
-    }
-    return best;
-  }
-
-  /** Interpolated body positions at time t (linear, nearest frames). */
-  sample(t) {
-    if (this.frames.length === 0) return null;
-    for (let i = 1; i < this.frames.length; i++) {
-      const a = this.frames[i - 1];
-      const b = this.frames[i];
-      if (a.t <= t && t <= b.t) {
-        const u = b.t === a.t ? 0 : (t - a.t) / (b.t - a.t);
-        return blendFrames(a, b, u);
-      }
-    }
-    return t <= this.frames[0].t ? this.frames[0] : this.frames[this.frames.length - 1];
-  }
-
-  clear() {
-    this.frames = [];
-  }
-}
-
-/** Blend two frames; body ids missing from one side snap to the other. */
-export function blendFrames(a, b, u) {
-  const bodies = [];
-  const map = new Map(b.bodies.map((bd) => [bd.id, bd]));
-  for (const bd of a.bodies) {
-    const other = map.get(bd.id);
-    bodies.push(other
-      ? { id: bd.id, x: bd.x + (other.x - bd.x) * u, y: bd.y + (other.y - bd.y) * u, angle: bd.angle + shortestAngle(other.angle - bd.angle) * u }
-      : bd);
-  }
-  for (const bd of b.bodies) {
-    if (!a.bodies.some((x) => x.id === bd.id)) bodies.push(bd);
-  }
-  return { t: a.t + (b.t - a.t) * u, bodies };
-}
-
-/** Wrap an angular delta into [-PI, PI] so blending takes the short way. */
-export function shortestAngle(d) {
-  while (d > Math.PI) d -= TAU;
-  while (d < -Math.PI) d += TAU;
-  return d;
+} catch {
+  // Non-browser environment: nothing to expose.
 }

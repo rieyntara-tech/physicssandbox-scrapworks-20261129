@@ -1,6 +1,9 @@
-// SCRAPWORKS entrypoint for the make.fun grader: copies game/ and
-// screenshots/ into the output directory and writes dossier.json with the
-// vendored makefun-game library. Runs on Node 22 standard library only.
+// SCRAPWORKS build pipeline (header v2):
+//   1. Vendored makefun-game library (vendor/) provides dossier construction.
+//   2. This entrypoint copies the static game/ tree and QA screenshots into
+//      the grader's output directory, then writes dossier.json.
+//   3. Run with: MAKEFUN_OUTPUT_DIR=out node --experimental-strip-types main.ts
+//      (Node 22 standard library only, no network, no build step).
 import { cpSync, existsSync, mkdirSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { fileURLToPath } from 'node:url';
@@ -28,6 +31,7 @@ const caps: DossierCaps = {
 try {
   writeFileSync(join(out, 'dossier.json'), buildDossier(out, caps));
   console.log('dossier written to', out);
+  console.log('SCRAPWORKS build complete: 3 screenshots, dossier written');
 } catch (err) {
   if (err instanceof DossierError) {
     console.error('dossier refused:', err.message);

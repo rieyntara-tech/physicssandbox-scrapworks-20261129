@@ -1,0 +1,46 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<title>SCRAPWORKS — Wreckyard Physics Sandbox</title>
+<meta name="viewport" content="width=1280">
+<style>
+  :root { --gold:#ffd76b; --panel:#12181f; }
+  html,body { margin:0; padding:0; background:#0b0f14; color:#e8eef5; overflow-x:hidden;
+    font-family: ui-monospace, Menlo, Consolas, monospace; }
+  #frame { width:1280px; margin:0 auto; }
+  header { display:flex; align-items:baseline; gap:14px; padding:8px 14px 4px; }
+  header h1 { font-size:22px; letter-spacing:3px; margin:0; color:var(--gold); }
+  header .tag { font-size:12px; color:#8fa3b8; }
+  header .scenario { margin-left:auto; font-size:12px; color:#8fa3b8; }
+  header .scenario b { color:#e8eef5; }
+  #toolbar { display:flex; gap:6px; padding:4px 14px 6px; background:var(--panel);
+    border-top:1px solid #2a3340; border-bottom:1px solid #2a3340; }
+  .tool-btn { position:relative; display:flex; align-items:center; gap:7px;
+    background:#1a222c; color:#e8eef5; border:1px solid #2f3a48; padding:6px 10px 6px 6px;
+    cursor:pointer; font: bold 12px ui-monospace, monospace; letter-spacing:1px; }
+  .tool-btn svg { width:22px; height:22px; display:block; }
+  .tool-btn .tool-key { background:#0b0f14; border:1px solid #3a4757; color:var(--gold);
+    font-size:10px; padding:1px 5px; margin-left:2px; }
+  .tool-btn:hover { border-color:var(--gold); }
+  .tool-btn.active { background:#31405136; border-color:var(--gold);
+    box-shadow:0 0 0 1px var(--gold) inset; color:var(--gold); }
+  #yard { display:block; background:#0b0f14; border:1px solid #2a3340; outline:none; }
+  footer { font-size:11px; color:#5d7186; padding:6px 14px; }
+</style>
+</head>
+<body>
+<div id="frame">
+  <header>
+    <h1>SCRAPWORKS</h1>
+    <span class="tag">WRECKYARD PHYSICS SANDBOX — spawn it, stack it, wreck it</span>
+    <span class="scenario">YARD: <b id="scenario">—</b></span>
+  </header>
+  <div id="toolbar" aria-label="build and spawn toolbar"></div>
+  <canvas id="yard" width="1280" height="800" tabindex="0"></canvas>
+  <footer>8 tools · 3 wreckyards · TNT chains · slow-mo · debris &amp; ragdolls — grab with the mouse, blast with X</footer>
+</div>
+<script src="vendor/matter.min.js"></script>
+<script type="module" src="src/main.js"></script>
+</body>
+</html>
